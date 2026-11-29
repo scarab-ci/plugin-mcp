@@ -1,6 +1,6 @@
 {
   "plugin": "mcp",
-  "image": "ghcr.io/thulasi-ram/scarab-plugin-mcp",
+  "image": "ghcr.io/scarab-ci/plugin-mcp",
   "capabilities": [],
   "extensions": [
     {
