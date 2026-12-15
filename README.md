@@ -28,6 +28,25 @@ Usage: [MCP plugin](https://thulasi-ram.github.io/scarab-ci/usage/mcp-plugin/).
    docker buildx imagetools inspect ghcr.io/scarab-ci/plugin-mcp:sha-<commit>
    ```
 
+## Connect from Claude Code
+
+Needs Scarab 0.20.1 or later. The org must list `claude.ai` among its client
+metadata hosts; the same host serves Claude Code's metadata document,
+`https://claude.ai/oauth/claude-code-client-metadata`.
+
+```sh
+claude mcp add --transport http <name> <endpoint URL>
+```
+
+Use the endpoint URL exactly as Scarab shows it, with no trailing `/`. Run
+`/mcp` in Claude Code to sign in. The browser opens Scarab's consent page,
+which asks for a passkey.
+
+Other native clients work when their metadata document lists a loopback
+redirect: `http://localhost/...`, `http://127.0.0.1/...` or `http://[::1]/...`.
+
+More: [Connect from Claude Code](https://thulasi-ram.github.io/scarab-ci/usage/mcp-plugin/#connect-from-claude-code).
+
 ## Develop
 
 ```sh
