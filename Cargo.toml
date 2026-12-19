@@ -1,7 +1,7 @@
 [package]
 name = "scarab-plugin-mcp"
 edition = "2021"
-version = "0.9.0"
+version = "0.1.2"
 license = "AGPL-3.0-only"
 
 # The MCP Plugin (ADR-0086 §10): an MCP server an app such as claude.ai
