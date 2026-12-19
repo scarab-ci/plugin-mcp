@@ -1,7 +1,9 @@
 //! The MCP tools: their fixed definitions, and each one as PluginApi calls.
 //!
 //! Every tool maps to one endpoint operation in `manifest.json`, whose `may`
-//! names the Scarab operations it needs and no more. Descriptions are fixed
+//! names the Scarab operations it needs and no more. `trigger_run` also
+//! names `run.read`: a dispatch that reuses a Run's file reads that Run, and
+//! Scarab checks that the call's DelegatedCallerHandle holds `run.read`. Descriptions are fixed
 //! strings: nothing fetched from Scarab is ever put into a definition.
 //!
 //! What Scarab returns (log lines, commit titles, step output, error bodies)
@@ -164,7 +166,10 @@ const TOOLS: &[ToolDef] = &[
         title: "Start a run",
         description: "Start a pipeline on a ref, as a manual dispatch by you. Scarab \
              applies the same rules as a dispatch from its UI, and records that it came \
-             through this app.",
+             through this app. A file input takes \"run:<run id>\": that Run's file for the \
+             same input, from a Run of this pipeline. This tool cannot upload a file. For \
+             files an agent chooses, commit them to the repository and pass the file's path \
+             as a text input.",
         read_only: false,
         destructive: false,
         schema: || {
@@ -174,7 +179,7 @@ const TOOLS: &[ToolDef] = &[
                     "repo": { "type": "string", "description": "The project (repository) name." },
                     "pipeline": { "type": "string", "description": "The pipeline name." },
                     "ref": { "type": "string", "description": "The branch, tag or commit to run." },
-                    "params": { "type": "object", "description": "Launch parameters, as `describe_pipeline` lists them." },
+                    "params": { "type": "object", "description": "Launch parameters, as `describe_pipeline` lists them. A file input takes \"run:<run id>\"." },
                     "reason": { "type": "string", "description": "Why, shown on the Run." }
                 }),
                 &["org", "repo", "pipeline", "ref"],
@@ -602,6 +607,7 @@ fn run_view(v: &Value) -> Value {
             "pipeline",
             "trigger_title",
             "params",
+            "file_params",
             "origin_pr_base",
             "origin_pr_head",
             "environment",
@@ -784,29 +790,81 @@ async fn list_artifacts(api: &ScarabApi<'_>, args: &Value) -> Outcome {
     Ok(answer("scarab artifacts", &Value::Array(list)))
 }
 
+/// The text a file input refuses anything but `run:<run id>` with.
+fn file_input_refusal(name: &str) -> String {
+    format!(
+        "`{name}` is a file input: pass \"run:<run id>\" naming a Run of this pipeline whose \
+         `{name}` file to reuse. This tool cannot upload a file."
+    )
+}
+
+/// The dispatch value of `value` for the file input `name`: `run:<run id>`
+/// becomes `{"from_run": <run id>, "param": <name>}`, that Run's file for the
+/// same input. Anything else is refused: this tool cannot upload, and an
+/// agent's own `{"upload": …}` or `{"from_run": …}` object is not passed on.
+fn file_value(name: &str, value: &Value) -> Result<Value, ToolOutcome> {
+    match value.as_str().and_then(|v| v.strip_prefix("run:")) {
+        Some(run) if !run.trim().is_empty() => {
+            Ok(json!({ "from_run": run.trim(), "param": name }))
+        }
+        _ => Err(ToolOutcome::failed(file_input_refusal(name))),
+    }
+}
+
+/// The names of the file inputs among `interface`'s inputs.
+fn file_inputs(interface: &Value) -> Vec<String> {
+    interface
+        .get("inputs")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter(|p| p.get("type").and_then(Value::as_str) == Some("file"))
+                .filter_map(|p| p.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 async fn trigger_run(api: &ScarabApi<'_>, args: &Value) -> Outcome {
     let org = need_str(args, "org")?;
     let repo = need_str(args, "repo")?;
     let pipeline = need_str(args, "pipeline")?;
     let git_ref = need_str(args, "ref")?;
-    let params = match args.get("params") {
-        None | Some(Value::Null) => json!({}),
-        Some(p @ Value::Object(_)) => p.clone(),
+    let mut params = match args.get("params") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(p)) => p.clone(),
         Some(_) => return Err(ToolOutcome::failed("`params` must be an object.")),
     };
-    let mut body = json!({ "ref": git_ref, "pipeline": pipeline, "params": params });
-    if let Some(reason) = opt_str(args, "reason")? {
+    let reason = opt_str(args, "reason")?;
+    let (org, repo) = (seg("org", org)?, seg("repo", repo)?);
+    let mut body = json!({ "ref": git_ref, "pipeline": pipeline });
+    // With params, read the interface at the ref to learn which inputs are
+    // files, and pin the dispatch to the commit that interface was read at,
+    // so the inputs checked here are the ones that run.
+    if !params.is_empty() {
+        let interface = api
+            .get_json(&format!(
+                "/v1/repos/{org}/{repo}/pipelines/{}/interface?ref={}",
+                seg("pipeline", pipeline)?,
+                encode_component(git_ref)
+            ))
+            .await?;
+        for name in file_inputs(&interface) {
+            if let Some(value) = params.get(&name) {
+                let mapped = file_value(&name, value)?;
+                params.insert(name, mapped);
+            }
+        }
+        if let Some(sha) = interface.get("sha").and_then(Value::as_str) {
+            body["sha"] = json!(sha);
+        }
+    }
+    body["params"] = Value::Object(params);
+    if let Some(reason) = reason {
         body["reason"] = json!(reason);
     }
     let v = api
-        .post_json(
-            &format!(
-                "/v1/repos/{}/{}/dispatch",
-                seg("org", org)?,
-                seg("repo", repo)?
-            ),
-            Some(&body),
-        )
+        .post_json(&format!("/v1/repos/{org}/{repo}/dispatch"), Some(&body))
         .await?;
     Ok(answer("scarab dispatch", &pick(&v, &["id", "status"])))
 }
@@ -928,6 +986,27 @@ mod tests {
         assert!(body.contains("\"size\": 1234"), "{body}");
         assert!(body.contains("\"from_run\": \"r0\""), "{body}");
         assert!(out.text.ends_with("</untrusted-data>"));
+    }
+
+    /// Only `run:<run id>` passes for a file input; a path, a digest, an
+    /// agent's own upload or reuse object and a bare `run:` are refused.
+    #[test]
+    fn a_file_input_takes_only_run_and_an_id() {
+        assert_eq!(
+            file_value("notes", &json!("run:abc")).unwrap(),
+            json!({ "from_run": "abc", "param": "notes" })
+        );
+        for bad in [
+            json!("./a.md"),
+            json!("sha256:3f0c"),
+            json!("run:"),
+            json!("run:  "),
+            json!({ "upload": "u1" }),
+            json!({ "from_run": "x", "param": "other" }),
+        ] {
+            let refused = file_value("notes", &bad).unwrap_err();
+            assert_eq!(refused.text, file_input_refusal("notes"), "{bad}");
+        }
     }
 
     #[test]
