@@ -31,7 +31,7 @@ const INSTALLATION_TOKEN: &str = "installation-token";
 
 /// Operations a tool's `may` names that no route it calls uses, because
 /// Scarab checks them on the call itself: a dispatch that reuses a Run's
-/// file reads that Run, so the caller must hold `run.read`.
+/// file reads that Run, so the call's handle must hold `run.read`.
 const CHECKED_BY_SCARAB: &[(&str, &str)] = &[("trigger_run", "run.read")];
 
 /// The commit the stand-in broker's pipeline interface is read at.
@@ -613,4 +613,33 @@ async fn trigger_run_maps_a_file_input_and_refuses_anything_else() {
             "{value} was dispatched"
         );
     }
+}
+
+/// Without params, `trigger_run` reads no interface and pins no commit:
+/// one call, the dispatch, with no `sha`.
+#[tokio::test]
+async fn trigger_run_without_params_dispatches_only() {
+    let (base, b) = broker().await;
+    let http = reqwest::Client::new();
+    let token = token_file("no-params");
+    let api = ScarabApi {
+        http: &http,
+        base: &base,
+        api_token_file: &token,
+        handle: HANDLE,
+        timeout: Duration::from_secs(10),
+    };
+    let out = tools::call(
+        &api,
+        "trigger_run",
+        &json!({ "org": "acme", "repo": "web", "pipeline": "deploy", "ref": "main" }),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    let seen = b.take();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].method, "POST");
+    assert_eq!(seen[0].path, "/v1/repos/acme/web/dispatch");
+    let body = seen[0].body.clone().expect("a JSON body");
+    assert!(body.get("sha").is_none(), "{body}");
 }

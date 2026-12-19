@@ -3,7 +3,7 @@
 //! Every tool maps to one endpoint operation in `manifest.json`, whose `may`
 //! names the Scarab operations it needs and no more. `trigger_run` also
 //! names `run.read`: a dispatch that reuses a Run's file reads that Run, and
-//! Scarab checks the caller may. Descriptions are fixed
+//! Scarab checks that the call's DelegatedCallerHandle holds `run.read`. Descriptions are fixed
 //! strings: nothing fetched from Scarab is ever put into a definition.
 //!
 //! What Scarab returns (log lines, commit titles, step output, error bodies)
