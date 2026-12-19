@@ -57,7 +57,7 @@
         },
         "trigger_run": {
           "match": { "method": "POST", "json": { "/method": "tools/call", "/params/name": "trigger_run" } },
-          "may": ["repo.dispatch"],
+          "may": ["repo.read", "repo.dispatch", "run.read"],
           "writes": 1
         },
         "rerun_step": {
