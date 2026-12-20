@@ -804,9 +804,7 @@ fn file_input_refusal(name: &str) -> String {
 /// agent's own `{"upload": …}` or `{"from_run": …}` object is not passed on.
 fn file_value(name: &str, value: &Value) -> Result<Value, ToolOutcome> {
     match value.as_str().and_then(|v| v.strip_prefix("run:")) {
-        Some(run) if !run.trim().is_empty() => {
-            Ok(json!({ "from_run": run.trim(), "param": name }))
-        }
+        Some(run) if !run.trim().is_empty() => Ok(json!({ "from_run": run.trim(), "param": name })),
         _ => Err(ToolOutcome::failed(file_input_refusal(name))),
     }
 }
