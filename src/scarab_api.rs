@@ -175,13 +175,31 @@ impl ScarabApi<'_> {
         Ok((text, cut))
     }
 
+    fn post(&self, path: &str) -> reqwest::RequestBuilder {
+        self.http
+            .post(format!("{}{path}", self.base))
+            .header(reqwest::header::ACCEPT, "application/json")
+    }
+
+    /// POST to `path` with no body. With a `tag` it goes as `If-Match`, and
+    /// Scarab answers 412 when the record has another tag by now.
+    pub async fn post_if_match(
+        &self,
+        path: &str,
+        tag: Option<&str>,
+    ) -> Result<Value, ApiCallError> {
+        let mut req = self.post(path);
+        if let Some(tag) = tag {
+            req = req.header(reqwest::header::IF_MATCH, tag);
+        }
+        let body = self.send(req).await?;
+        Self::json(&body)
+    }
+
     /// POST to `path`, with `body` as JSON when there is one. An empty answer
     /// (a 202 with no body) reads as `null`.
     pub async fn post_json(&self, path: &str, body: Option<&Value>) -> Result<Value, ApiCallError> {
-        let mut req = self
-            .http
-            .post(format!("{}{path}", self.base))
-            .header(reqwest::header::ACCEPT, "application/json");
+        let mut req = self.post(path);
         if let Some(body) = body {
             req = req.json(body);
         }

@@ -99,7 +99,8 @@ const TOOLS: &[ToolDef] = &[
         name: "get_run",
         title: "Get a run",
         description: "Get one Run: its status, its Steps with their status and needs, and \
-             each Step's tries with their outcome and failure.",
+             each Step's tries with their outcome and failure. Its `rerun_etag` is for \
+             `rerun_step` and `retry_step`.",
         read_only: true,
         destructive: false,
         schema: || {
@@ -190,14 +191,16 @@ const TOOLS: &[ToolDef] = &[
         name: "rerun_step",
         title: "Rerun a step",
         description: "Run a Step again, and the Steps after it that depend on it. Scarab \
-             returns the plan it carried out.",
+             returns the plan it carried out. Pass the `rerun_etag` that `get_run` gave, so \
+             that a call sent twice reruns the Step once.",
         read_only: false,
         destructive: false,
         schema: || {
             object(
                 json!({
                     "run_id": { "type": "string", "description": "The Run's id." },
-                    "step": { "type": "string", "description": "The Step's key or id." }
+                    "step": { "type": "string", "description": "The Step's key or id." },
+                    "rerun_etag": { "type": "string", "description": RERUN_ETAG_HELP }
                 }),
                 &["run_id", "step"],
             )
@@ -206,14 +209,17 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "retry_step",
         title: "Retry a failed step",
-        description: "Try a failed Step again. Scarab refuses when the Step has not failed.",
+        description: "Try a failed Step again. Scarab refuses when the Step has not failed. \
+             Pass the `rerun_etag` that `get_run` gave, so that a call sent twice retries the \
+             Step once.",
         read_only: false,
         destructive: false,
         schema: || {
             object(
                 json!({
                     "run_id": { "type": "string", "description": "The Run's id." },
-                    "step": { "type": "string", "description": "The Step's key or id." }
+                    "step": { "type": "string", "description": "The Step's key or id." },
+                    "rerun_etag": { "type": "string", "description": RERUN_ETAG_HELP }
                 }),
                 &["run_id", "step"],
             )
@@ -233,6 +239,11 @@ const TOOLS: &[ToolDef] = &[
         },
     },
 ];
+
+/// What the `rerun_etag` argument is for, on both tools that take it.
+const RERUN_ETAG_HELP: &str = "The Run's `rerun_etag`, copied from `get_run`. Scarab then does \
+     this only when the Run was not changed since, and otherwise answers 412. Leave it out when \
+     `get_run` gives none (an older Scarab).";
 
 fn object(properties: Value, required: &[&str]) -> Value {
     json!({
@@ -310,6 +321,7 @@ impl From<ApiCallError> for ToolOutcome {
                     403 => "Scarab refused (403): your role, what you granted this app, or what the plugin may do does not cover this.",
                     404 => "Scarab found no such repository, Run or Step, or you may not see it (404).",
                     409 => "Scarab refused because of the current state (409), for example a Run that has already finished.",
+                    412 => "Nothing was started by this call: the Run was changed since you read it (412), for example by a rerun, a retry or a cancel. An earlier call of yours may be that change. Read the Run again with `get_run` before you decide.",
                     429 => "Scarab is limiting requests (429). Wait before trying again.",
                     _ => "Scarab could not do this.",
                 };
@@ -649,8 +661,20 @@ fn run_view(v: &Value) -> Value {
                 .collect()
         })
         .unwrap_or_default();
+    // Before the Steps: a long answer is cut at its end.
+    if let Some(tag) = v.get("rerun_etag").and_then(Value::as_str) {
+        out["rerun_etag"] = json!(bare_tag(tag));
+    }
     out["steps"] = Value::Array(steps);
     out
+}
+
+/// An entity tag without its quotes. The agent sees it so: quotes inside a
+/// JSON string are easily lost when it is copied into the next call.
+fn bare_tag(tag: &str) -> &str {
+    tag.strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .unwrap_or(tag)
 }
 
 async fn get_run(api: &ScarabApi<'_>, args: &Value) -> Outcome {
@@ -870,14 +894,15 @@ async fn trigger_run(api: &ScarabApi<'_>, args: &Value) -> Outcome {
 async fn step_action(api: &ScarabApi<'_>, args: &Value, verb: &str) -> Outcome {
     let run_id = need_str(args, "run_id")?;
     let step = need_str(args, "step")?;
+    let tag = opt_str(args, "rerun_etag")?.map(|t| format!("\"{}\"", bare_tag(t.trim())));
     let v = api
-        .post_json(
+        .post_if_match(
             &format!(
                 "/v1/runs/{}/steps/{}/{verb}",
                 seg("run_id", run_id)?,
                 seg("step", step)?
             ),
-            None,
+            tag.as_deref(),
         )
         .await?;
     Ok(answer(&format!("scarab {verb} plan"), &v))
