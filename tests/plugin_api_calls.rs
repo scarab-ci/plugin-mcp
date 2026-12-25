@@ -63,6 +63,7 @@ fn run() -> Value {
     json!({
         "id": "r1",
         "status": "failed",
+        "rerun_etag": "\"3\"",
         "steps": [{
             "key": "build",
             "id": "build",
@@ -88,6 +89,9 @@ async fn answer(State(b): State<Broker>, req: Request) -> Response {
     let path = req.uri().path().to_string();
     let query = req.uri().query().map(str::to_string);
     let headers = req.headers().clone();
+    let if_match = headers
+        .get("if-match")
+        .map(|v| v.to_str().unwrap().to_string());
     let bytes = axum::body::to_bytes(req.into_body(), 1 << 20)
         .await
         .unwrap_or_default();
@@ -144,6 +148,14 @@ async fn answer(State(b): State<Broker>, req: Request) -> Response {
         ("GET", p) if p.ends_with("/logs/raw") => log_text().into_response(),
         ("GET", p) if p.ends_with("/runs") => Json(json!({ "runs": [] })).into_response(),
         ("GET", _) => Json(json!([])).into_response(),
+        // Run r1 is at tag 3; as Scarab does, no tag is no condition.
+        ("POST", p) if p.starts_with("/v1/runs/r1/steps/") => match if_match.as_deref() {
+            _ if p.contains("/steps/lost/") => {
+                (StatusCode::BAD_GATEWAY, "no answer from upstream").into_response()
+            }
+            None | Some("\"3\"") => Json(json!({ "rerun_etag": "\"4\"" })).into_response(),
+            Some(_) => (StatusCode::PRECONDITION_FAILED, "the Run was changed").into_response(),
+        },
         (_, p) if p.ends_with("/dispatch") => {
             Json(json!({ "id": "r2", "status": "queued" })).into_response()
         }
@@ -342,6 +354,85 @@ async fn each_tool_uses_exactly_the_operations_its_manifest_entry_may_use() {
         .delegable_operations()
         .iter()
         .any(|op| op.starts_with("gate.")));
+}
+
+// An agent whose call lost its answer sends the call again. With the tag
+// `get_run` gave, Scarab refuses the second one, and the agent is told to
+// read the Run and not that the Step failed to start.
+#[tokio::test]
+async fn a_rerun_or_retry_sends_the_tag_get_run_gave_and_says_when_the_run_changed() {
+    let (base, b) = broker().await;
+    let http = reqwest::Client::new();
+    let token = token_file("etag");
+    let api = ScarabApi {
+        http: &http,
+        base: &base,
+        api_token_file: &token,
+        handle: HANDLE,
+        timeout: Duration::from_secs(10),
+    };
+    let run = tools::call(&api, "get_run", &json!({ "run_id": "r1" })).await;
+    assert!(run.text.contains("\"rerun_etag\": \"3\""), "{}", run.text);
+    b.take();
+
+    for tool in ["rerun_step", "retry_step"] {
+        // As shown, as a number, and with the quotes of the header kept.
+        for (tag, sent, refused) in [
+            (Some(json!("3")), Some("\"3\""), false),
+            (Some(json!(3)), Some("\"3\""), false),
+            (Some(json!(" \"3\" ")), Some("\"3\""), false),
+            (Some(json!("2")), Some("\"2\""), true),
+            (None, None, false),
+        ] {
+            let mut args = json!({ "run_id": "r1", "step": "build" });
+            if let Some(tag) = tag {
+                args["rerun_etag"] = tag;
+            }
+            let outcome = tools::call(&api, tool, &args).await;
+            assert_eq!(outcome.is_error, refused, "{tool}: {}", outcome.text);
+            if refused {
+                assert!(outcome.text.contains("(412)"), "{}", outcome.text);
+                assert!(outcome.text.contains("`get_run`"), "{}", outcome.text);
+            } else {
+                let next = "\"rerun_etag\": \"4\"";
+                assert!(outcome.text.contains(next), "{}", outcome.text);
+            }
+            let seen = b.take();
+            assert_eq!(seen.len(), 1, "{tool} sends the request once");
+            let header = seen[0].headers.get("if-match");
+            assert_eq!(header.map(|v| v.to_str().unwrap()), sent, "{tool}");
+        }
+        // Not a tag: refused, and not sent without one.
+        for tag in [
+            json!(""),
+            json!(" "),
+            json!("*"),
+            json!("W/\"3\""),
+            json!("\"3\",\"4\""),
+            json!("3, 4"),
+            json!("3\n4"),
+            json!("3\u{e9}"),
+            json!(-3),
+            json!(["3"]),
+        ] {
+            let args = json!({ "run_id": "r1", "step": "build", "rerun_etag": tag });
+            let outcome = tools::call(&api, tool, &args).await;
+            assert!(outcome.is_error, "{tag}: {}", outcome.text);
+            assert!(outcome.text.contains("`rerun_etag` is not"), "{tag}");
+            assert!(b.take().is_empty(), "{tag} reached the broker");
+        }
+        // No answer to go by: the agent is told what to send next.
+        for (tag, says) in [
+            (Some("3"), "with the same `rerun_etag`"),
+            (None, "with `get_run` before"),
+        ] {
+            let args = json!({ "run_id": "r1", "step": "lost", "rerun_etag": tag });
+            let outcome = tools::call(&api, tool, &args).await;
+            assert!(outcome.is_error);
+            assert!(outcome.text.contains(says), "{}", outcome.text);
+            b.take();
+        }
+    }
 }
 
 #[tokio::test]
