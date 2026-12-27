@@ -1413,6 +1413,7 @@ name = "scarab-plugin-mcp"
 version = "0.9.0"
 dependencies = [
  "axum",
+ "getrandom 0.4.3",
  "reqwest",
  "scarab-plugin",
  "serde_json",
