@@ -810,7 +810,13 @@ async fn trigger_run_sends_a_key_and_names_it_when_the_answer_is_lost() {
     assert!(reused.text.contains("r7"), "{}", reused.text);
     b.take();
 
-    for bad in [json!("has space"), json!("x".repeat(129)), json!("é")] {
+    for bad in [
+        json!(""),
+        json!(" "),
+        json!("has space"),
+        json!("x".repeat(129)),
+        json!("é"),
+    ] {
         let refused = tools::call(&api, "trigger_run", &trigger("web", bad.clone())).await;
         assert!(refused.is_error, "{bad}");
         assert!(b.take().is_empty(), "{bad} reached the broker");

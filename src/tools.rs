@@ -912,13 +912,17 @@ async fn trigger_run(api: &ScarabApi<'_>, args: &Value) -> Outcome {
 /// the answer names when the agent needs it. One Scarab would refuse is
 /// refused here, before anything is read.
 fn start_key(args: &Value) -> Result<String, ToolOutcome> {
-    let Some(key) = opt_str(args, "idempotency_key")? else {
+    // `opt_str` takes a blank for none, and the agent would think it was used.
+    let blank = |v: &Value| v.as_str().is_some_and(|k| k.trim().is_empty());
+    let given = opt_str(args, "idempotency_key")?;
+    if given.is_none() && !args.get("idempotency_key").is_some_and(blank) {
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes)
             .map_err(|e| ToolOutcome::failed(format!("Nothing was started: no random key: {e}")))?;
         return Ok(bytes.iter().map(|b| format!("{b:02x}")).collect());
-    };
-    if key.len() > KEY_MAX || !key.bytes().all(|b| b.is_ascii_graphic()) {
+    }
+    let key = given.unwrap_or_default();
+    if key.is_empty() || key.len() > KEY_MAX || !key.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(ToolOutcome::failed(format!(
             "`idempotency_key` must be 1 to {KEY_MAX} visible ASCII characters, with no space."
         )));
