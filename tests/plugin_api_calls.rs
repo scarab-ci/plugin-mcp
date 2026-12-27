@@ -156,6 +156,20 @@ async fn answer(State(b): State<Broker>, req: Request) -> Response {
             None | Some("\"3\"") => Json(json!({ "rerun_etag": "\"4\"" })).into_response(),
             Some(_) => (StatusCode::PRECONDITION_FAILED, "the Run was changed").into_response(),
         },
+        (_, "/v1/repos/acme/lost/dispatch") => {
+            (StatusCode::BAD_GATEWAY, "no answer from upstream").into_response()
+        }
+        // As Scarab does for a key of another request, or of one it handles.
+        (_, "/v1/repos/acme/reused/dispatch") => (
+            StatusCode::CONFLICT,
+            Json(json!({ "code": "idempotency_key_reused", "message": "m", "run": "r7" })),
+        )
+            .into_response(),
+        (_, "/v1/repos/acme/busy/dispatch") => (
+            StatusCode::CONFLICT,
+            Json(json!({ "code": "idempotency_key_in_progress", "message": "m" })),
+        )
+            .into_response(),
         (_, p) if p.ends_with("/dispatch") => {
             Json(json!({ "id": "r2", "status": "queued" })).into_response()
         }
@@ -733,4 +747,78 @@ async fn trigger_run_without_params_dispatches_only() {
     assert_eq!(seen[0].path, "/v1/repos/acme/web/dispatch");
     let body = seen[0].body.clone().expect("a JSON body");
     assert!(body.get("sha").is_none(), "{body}");
+}
+
+/// Kills: a call sent again that starts a second Run, because it had no key,
+/// another one, or one the agent was never told; and a key Scarab refuses
+/// sent on, after a read that was for nothing.
+#[tokio::test]
+async fn trigger_run_sends_a_key_and_names_it_when_the_answer_is_lost() {
+    let (base, b) = broker().await;
+    let http = reqwest::Client::new();
+    let token = token_file("start-key");
+    let api = ScarabApi {
+        http: &http,
+        base: &base,
+        api_token_file: &token,
+        handle: HANDLE,
+        timeout: Duration::from_secs(10),
+    };
+    let trigger = |repo: &str, key: Value| {
+        json!({
+            "org": "acme", "repo": repo, "pipeline": "deploy", "ref": "main",
+            "idempotency_key": key
+        })
+    };
+    let sent = || {
+        let seen = b.take();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let key = seen[0].headers.get("idempotency-key").expect("a key");
+        key.to_str().unwrap().to_string()
+    };
+
+    let ok = tools::call(&api, "trigger_run", &trigger("web", json!("deploy-1"))).await;
+    assert!(!ok.is_error, "{}", ok.text);
+    assert_eq!(sent(), "deploy-1");
+
+    // The agent named none: each call has its own, and a lost one is told.
+    let mut random = Vec::new();
+    for _ in 0..2 {
+        let lost = tools::call(&api, "trigger_run", &trigger("lost", Value::Null)).await;
+        assert!(lost.is_error);
+        let key = sent();
+        assert_eq!(key.len(), 32, "{key}");
+        let named = format!("Send the same call again with `idempotency_key` \"{key}\"");
+        assert!(lost.text.contains(&named), "{}", lost.text);
+        random.push(key);
+    }
+    assert_ne!(random[0], random[1]);
+
+    for (repo, says) in [
+        ("reused", "This call started nothing"),
+        (
+            "busy",
+            "again in a few seconds, with `idempotency_key` \"k\"",
+        ),
+    ] {
+        let refused = tools::call(&api, "trigger_run", &trigger(repo, json!("k"))).await;
+        assert!(refused.is_error);
+        assert!(refused.text.contains(says), "{repo}: {}", refused.text);
+        assert_eq!(sent(), "k");
+    }
+    let reused = tools::call(&api, "trigger_run", &trigger("reused", json!("k"))).await;
+    assert!(reused.text.contains("r7"), "{}", reused.text);
+    b.take();
+
+    for bad in [
+        json!(""),
+        json!(" "),
+        json!("has space"),
+        json!("x".repeat(129)),
+        json!("é"),
+    ] {
+        let refused = tools::call(&api, "trigger_run", &trigger("web", bad.clone())).await;
+        assert!(refused.is_error, "{bad}");
+        assert!(b.take().is_empty(), "{bad} reached the broker");
+    }
 }

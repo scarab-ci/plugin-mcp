@@ -196,13 +196,22 @@ impl ScarabApi<'_> {
         Self::json(&body)
     }
 
-    /// POST to `path`, with `body` as JSON when there is one. An empty answer
-    /// (a 202 with no body) reads as `null`.
-    pub async fn post_json(&self, path: &str, body: Option<&Value>) -> Result<Value, ApiCallError> {
-        let mut req = self.post(path);
-        if let Some(body) = body {
-            req = req.json(body);
-        }
+    /// POST to `path` with no body. An empty answer (a 202 with no body)
+    /// reads as `null`.
+    pub async fn post_empty(&self, path: &str) -> Result<Value, ApiCallError> {
+        let body = self.send(self.post(path)).await?;
+        Self::json(&body)
+    }
+
+    /// POST `body` to `path` as JSON, with `key` as its `Idempotency-Key`:
+    /// Scarab does what the same request with the same key asks for once.
+    pub async fn post_keyed(
+        &self,
+        path: &str,
+        body: &Value,
+        key: &str,
+    ) -> Result<Value, ApiCallError> {
+        let req = self.post(path).header("idempotency-key", key).json(body);
         let body = self.send(req).await?;
         Self::json(&body)
     }

@@ -170,7 +170,8 @@ const TOOLS: &[ToolDef] = &[
              through this app. A file input takes \"run:<run id>\": that Run's file for the \
              same input, from a Run of this pipeline. This tool cannot upload a file. For \
              files an agent chooses, commit them to the repository and pass the file's path \
-             as a text input.",
+             as a text input. Pass a new `idempotency_key` for each Run you want. When the \
+             answer is lost, send the same call again with the same key: one Run is started.",
         read_only: false,
         destructive: false,
         schema: || {
@@ -181,7 +182,8 @@ const TOOLS: &[ToolDef] = &[
                     "pipeline": { "type": "string", "description": "The pipeline name." },
                     "ref": { "type": "string", "description": "The branch, tag or commit to run." },
                     "params": { "type": "object", "description": "Launch parameters, as `describe_pipeline` lists them. A file input takes \"run:<run id>\"." },
-                    "reason": { "type": "string", "description": "Why, shown on the Run." }
+                    "reason": { "type": "string", "description": "Why, shown on the Run." },
+                    "idempotency_key": { "type": "string", "minLength": 1, "maxLength": KEY_MAX, "description": IDEMPOTENCY_KEY_HELP }
                 }),
                 &["org", "repo", "pipeline", "ref"],
             )
@@ -240,6 +242,15 @@ const TOOLS: &[ToolDef] = &[
         },
     },
 ];
+
+/// The most characters of an `idempotency_key`, as Scarab takes it.
+const KEY_MAX: usize = 128;
+
+/// What the `idempotency_key` argument is for.
+const IDEMPOTENCY_KEY_HELP: &str = "A name you make up for this one Run, 1 to 128 visible ASCII \
+     characters with no space, such as `deploy-web-` and random letters. Scarab starts one Run \
+     for it. When a call times out or its answer is lost, send it again with the same key and the \
+     same arguments, and you get the Run it started. For another Run, use another key.";
 
 /// What the `rerun_etag` argument is for, on both tools that take it.
 const RERUN_ETAG_HELP: &str = "The Run's `rerun_etag`, copied from `get_run`. Scarab then does \
@@ -861,6 +872,7 @@ async fn trigger_run(api: &ScarabApi<'_>, args: &Value) -> Outcome {
         Some(_) => return Err(ToolOutcome::failed("`params` must be an object.")),
     };
     let reason = opt_str(args, "reason")?;
+    let key = start_key(args)?;
     let (org, repo) = (seg("org", org)?, seg("repo", repo)?);
     let mut body = json!({ "ref": git_ref, "pipeline": pipeline });
     // With params, read the interface at the ref to learn which inputs are
@@ -889,9 +901,68 @@ async fn trigger_run(api: &ScarabApi<'_>, args: &Value) -> Outcome {
         body["reason"] = json!(reason);
     }
     let v = api
-        .post_json(&format!("/v1/repos/{org}/{repo}/dispatch"), Some(&body))
-        .await?;
-    Ok(answer("scarab dispatch", &pick(&v, &["id", "status"])))
+        .post_keyed(&format!("/v1/repos/{org}/{repo}/dispatch"), &body, &key)
+        .await
+        .map_err(|e| dispatch_failed(e, &key))?;
+    let run = pick(&v, &["id", "status", "created_at", "already_started"]);
+    Ok(answer("scarab dispatch", &run))
+}
+
+/// The key of a dispatch: the call's `idempotency_key`, or a random one that
+/// the answer names when the agent needs it. One Scarab would refuse is
+/// refused here, before anything is read.
+fn start_key(args: &Value) -> Result<String, ToolOutcome> {
+    // `opt_str` takes a blank for none, and the agent would think it was used.
+    let blank = |v: &Value| v.as_str().is_some_and(|k| k.trim().is_empty());
+    let given = opt_str(args, "idempotency_key")?;
+    if given.is_none() && !args.get("idempotency_key").is_some_and(blank) {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes)
+            .map_err(|e| ToolOutcome::failed(format!("Nothing was started: no random key: {e}")))?;
+        return Ok(bytes.iter().map(|b| format!("{b:02x}")).collect());
+    }
+    let key = given.unwrap_or_default();
+    if key.is_empty() || key.len() > KEY_MAX || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(ToolOutcome::failed(format!(
+            "`idempotency_key` must be 1 to {KEY_MAX} visible ASCII characters, with no space."
+        )));
+    }
+    Ok(key.to_string())
+}
+
+/// A dispatch that gave no Run. Without an answer, or with a 5xx (a proxy's
+/// too), Scarab may have started it: the agent is told to send the call again
+/// with its key, which starts nothing twice.
+fn dispatch_failed(e: ApiCallError, key: &str) -> ToolOutcome {
+    let code = match &e {
+        ApiCallError::Status { body, .. } => serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|b| b.get("code")?.as_str().map(str::to_string)),
+        _ => None,
+    };
+    let next = match (&e, code.as_deref()) {
+        (_, Some("idempotency_key_reused")) => {
+            "This `idempotency_key` already started a Run, named below, with other arguments or at \
+             another commit of the ref. This call started nothing. Look at that Run before you \
+             start another with a new key."
+                .to_string()
+        }
+        (_, Some("idempotency_key_in_progress")) => format!(
+            "Another call with this key is starting the Run now. Send the same call again in a few \
+             seconds, with `idempotency_key` \"{key}\"."
+        ),
+        // Scarab's own 503: it cannot keep a key to one Run now.
+        (_, Some("idempotency_unavailable")) | (ApiCallError::Token(_), _) => {
+            "Nothing was started.".to_string()
+        }
+        (ApiCallError::Status { status, .. }, _) if *status < 500 => return e.into(),
+        _ => format!(
+            "Scarab may have started this Run. Send the same call again with `idempotency_key` \
+             \"{key}\": you get the Run if it was started, and it is not started twice. A Scarab \
+             older than 0.31 ignores the key, so if yours may be, look with `list_runs` first."
+        ),
+    };
+    ToolOutcome::failed(format!("{next}\n{}", ToolOutcome::from(e).text))
 }
 
 async fn step_action(api: &ScarabApi<'_>, args: &Value, verb: &str) -> Outcome {
@@ -959,7 +1030,7 @@ fn step_action_failed(e: ApiCallError, tagged: bool) -> ToolOutcome {
 
 async fn cancel_run(api: &ScarabApi<'_>, args: &Value) -> Outcome {
     let run_id = need_str(args, "run_id")?;
-    api.post_json(&format!("/v1/runs/{}/cancel", seg("run_id", run_id)?), None)
+    api.post_empty(&format!("/v1/runs/{}/cancel", seg("run_id", run_id)?))
         .await?;
     Ok(ToolOutcome::ok(
         "Scarab recorded the cancellation. Running Steps stop shortly; use `get_run` to see the result."
