@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 #
 # The MCP plugin for Scarab: an MCP server that apps such as claude.ai reach
 # through the endpoint Scarab serves for its installation. An org admin
@@ -15,7 +15,8 @@
 #
 #   docker build -t plugin-mcp .
 
-FROM rust:1-bookworm AS chef
+# The version of rust-toolchain.toml. Every image here is pinned by digest.
+FROM rust:1.97.0-trixie@sha256:b92b8c8574f8f3b207fcb0912fb3e2de4041580b5934d90312d53938c9a038a9 AS chef
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \
@@ -26,6 +27,14 @@ WORKDIR /src
 COPY rust-toolchain.toml ./
 RUN rustc --version
 RUN cargo install cargo-chef --locked --version 0.1.78
+
+# cargo-auditable writes the list of crates into the binary. Without it an SBOM
+# or a CVE scan of this image sees the Debian packages and no crate.
+ADD --checksum=sha256:fb53604bb3adb21bf08e2ba8277a9b6aa33e3d67345adf53f9889a71b3978cf2 \
+    https://static.crates.io/crates/cargo-auditable/cargo-auditable-0.7.8.crate /tmp/cargo-auditable.crate
+RUN tar -xzf /tmp/cargo-auditable.crate -C /tmp \
+    && cargo install --locked --path /tmp/cargo-auditable-0.7.8 \
+    && rm -rf /tmp/cargo-auditable*
 
 FROM chef AS planner
 COPY Cargo.toml Cargo.lock ./
@@ -39,10 +48,11 @@ RUN cargo chef cook --release --locked --recipe-path recipe.json
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
-RUN cargo build --release --locked --bin scarab-plugin-mcp \
+RUN cargo auditable build --release --locked --bin scarab-plugin-mcp \
+    && readelf --sections --wide target/release/scarab-plugin-mcp | grep -q '\.dep-v0' \
     && cp target/release/scarab-plugin-mcp /usr/local/bin/scarab-plugin-mcp
 
-FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS plugin
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd AS plugin
 COPY --from=builder /usr/local/bin/scarab-plugin-mcp /usr/local/bin/scarab-plugin-mcp
 # Numeric, so `runAsNonRoot` can verify it without resolving a name (the
 # restricted profile; the runtime also sets runAsUser 65532).
